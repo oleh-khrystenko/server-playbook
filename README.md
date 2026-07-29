@@ -10,7 +10,7 @@ Step-by-step guide to bring up a production-grade single-VPS stack on Ubuntu 24.
 - **CDN / DNS:** Cloudflare in front (Full Strict mode).
 - **Hard perimeter:** UFW (22/80/443), fail2ban (sshd), key-only SSH, root login off.
 - **Backups:** restic → Cloudflare R2 (or B2/S3), nightly, 7d / 4w / 6m retention.
-- **Updates:** unattended-upgrades + auto-reboot 04:00 Sunday.
+- **Updates:** unattended-upgrades + auto-reboot at 04:00 on any night a reboot is pending.
 
 ## How to use this playbook
 
@@ -27,6 +27,7 @@ Replace these placeholders everywhere:
 | `<R2_ACCOUNT_ID>` | Cloudflare R2 account ID | `abcd1234…` |
 | `<R2_ACCESS_KEY_ID>` / `<R2_SECRET_ACCESS_KEY>` | R2 API token, scoped to one bucket | `…` |
 | `<GITHUB_REPO>` | git URL of the app repo | `git@github.com:org/repo.git` |
+| `<IPV4>` / `<IPV6>` | VPS public IPv4 / IPv6 | `203.0.113.10` / `2001:db8::1` |
 
 ## Files
 

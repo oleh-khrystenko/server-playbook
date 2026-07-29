@@ -27,7 +27,8 @@ If the provider gave you `root`-only access, log in as root, create the deploy u
 
 ```bash
 sudo hostnamectl set-hostname <PROJECT>-prod-1
-echo "127.0.1.1 <PROJECT>-prod-1" | sudo tee -a /etc/hosts
+grep -qF '127.0.1.1 <PROJECT>-prod-1' /etc/hosts || \
+    echo "127.0.1.1 <PROJECT>-prod-1" | sudo tee -a /etc/hosts
 
 sudo timedatectl set-timezone UTC          # keep server clocks in UTC, render in app
 timedatectl                                 # verify
@@ -69,7 +70,11 @@ uptime             # fresh
 
 ```bash
 sudo apt -y install unattended-upgrades
-sudo dpkg-reconfigure -plow unattended-upgrades   # accept defaults
+# non-interactive equivalent of `dpkg-reconfigure -plow` + accepting the default "yes"
+# (the -plow variant opens a debconf dialog and hangs in sessions without a terminal)
+echo 'unattended-upgrades unattended-upgrades/enable_auto_updates boolean true' | \
+    sudo debconf-set-selections
+sudo dpkg-reconfigure -f noninteractive unattended-upgrades
 ```
 
 Add a local override so the box reboots itself when a kernel update needs it:
@@ -83,13 +88,38 @@ Unattended-Upgrade::Automatic-Reboot-Time "04:00";
 EOF
 ```
 
+`Automatic-Reboot-Time` is a **time of day only — there is no day-of-week option**. `apt-daily-upgrade.timer` runs every day, so if a kernel update lands on a Tuesday the box reboots at 04:00 Tuesday. Plan long-running night jobs around 04:00 *every* night, not just Sunday.
+
+By default unattended-upgrades only applies Ubuntu's own security pocket. The Caddy and Docker apt repos added later (`06`, `04`) are **not** covered, which would leave the internet-facing proxy unpatched forever. Add Caddy — it terminates TLS for the public internet and a package upgrade restarts one service in about a second:
+
+```bash
+sudo tee /etc/apt/apt.conf.d/53unattended-upgrades-thirdparty <<'EOF'
+// Auto-upgrade Caddy (dl.cloudsmith.io): internet-facing, cheap to restart.
+//
+// docker-ce (download.docker.com) is deliberately NOT here. Live restore keeps
+// containers running only across *patch* releases (YY.MM.x); across a minor bump
+// the daemon may fail to reattach to running containers, and then it cannot manage
+// them until they are stopped by hand. Not a thing to discover from an unattended
+// 04:00 upgrade — Docker is upgraded deliberately instead, see 04 section 4.
+Unattended-Upgrade::Origins-Pattern {
+    "site=dl.cloudsmith.io";
+};
+EOF
+```
+
+Residual risk of the Caddy line: if an upgrade ever restarts Caddy against a config it rejects, the site stays down until someone notices. That is what the outside-in uptime check in `07` §1 is for.
+
 Verify the timer is running:
 
 ```bash
 systemctl list-timers apt-daily-upgrade.timer
 ```
 
-You should see a `Next` value within 24 h.
+You should see a `Next` value within 24 h. Once `06` is done, confirm the extra origin is picked up:
+
+```bash
+sudo unattended-upgrade --dry-run -d 2>&1 | grep -A12 'Allowed origins'
+```
 
 ## 7. Sanity checks before continuing
 

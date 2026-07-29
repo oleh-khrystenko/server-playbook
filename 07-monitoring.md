@@ -94,7 +94,7 @@ To save costs and noise on a tiny VPS, this is optional. The outside-in uptime c
 | `journalctl -u docker` | Docker daemon events; OOM kills. |
 | `docker logs <name>` | App stdout/stderr per container. |
 | `/var/log/auth.log` | SSH attempts (mostly fail2ban-actioned brute force noise). |
-| `/var/log/cyanship-backup.log` | Output of the nightly backup script (see `08-backups.md`). |
+| `/var/log/<PROJECT>-backup.log` | Output of the nightly backup script (see `08-backups.md`). |
 | `journalctl -k --since today` | Kernel messages, including `[UFW BLOCK]` (firewall drops). |
 
 ## 6. Verification

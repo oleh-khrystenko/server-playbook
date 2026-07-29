@@ -9,7 +9,10 @@ This guide assumes a Compose v2 stack with three services (`web`, `api`, `redis`
 If the repo is private, set up a deploy key:
 
 ```bash
-ssh-keygen -t ed25519 -f ~/.ssh/github_deploy -N "" -C "<PROJECT>-deploy@<DOMAIN>"
+# the guard keeps a re-run from prompting "Overwrite (y/n)?" — or worse, silently
+# rotating a key that is already registered on GitHub
+[ -f ~/.ssh/github_deploy ] || \
+    ssh-keygen -t ed25519 -f ~/.ssh/github_deploy -N "" -C "<PROJECT>-deploy@<DOMAIN>"
 cat ~/.ssh/github_deploy.pub          # add this to the GitHub deploy keys (read-only)
 ```
 
@@ -18,7 +21,9 @@ Then:
 ```bash
 sudo install -d -o <USER> -g <USER> /opt/<PROJECT>
 cd /opt/<PROJECT>
-GIT_SSH_COMMAND="ssh -i ~/.ssh/github_deploy -o IdentitiesOnly=yes" \
+# accept-new: pin github.com's host key on first contact instead of stopping at an
+# interactive prompt (still refuses if the key later changes)
+GIT_SSH_COMMAND="ssh -i ~/.ssh/github_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
     git clone <GITHUB_REPO> .
 ```
 
@@ -30,9 +35,19 @@ Never check secrets into the repo. The repo should ship `.env.example` with the 
 
 ```bash
 cp .env.example .env
-chmod 600 .env
-vim .env       # paste real keys
+chmod 600 .env       # BEFORE the secrets go in
+vim .env             # paste real keys
 ```
+
+Working non-interactively (no terminal editor)? Overwrite via heredoc instead — the `600` perms set above survive:
+
+```bash
+tee .env > /dev/null <<'EOF'
+…full contents of .env with real values…
+EOF
+```
+
+The heredoc path is for non-interactive sessions, which write no shell history. Typed into an interactive terminal, a heredoc body — secrets included — lands in `~/.bash_history` and stays there; use the editor there, or `set +o history` first and `set -o history` after.
 
 Mandatory hygiene:
 
@@ -123,6 +138,7 @@ Notes:
 - `api` and `redis` stay on the `internal` network, never reachable from outside.
 - `depends_on … condition: service_healthy` makes `compose up` wait for upstream health.
 - The double `$$HOSTNAME` escapes the `$` so compose passes the literal `$HOSTNAME` into the container shell.
+- The healthcheck binary must exist in the image: alpine images ship busybox `wget`, but debian-slim ships neither `wget` nor `curl` — install one in the Dockerfile or switch the test to something the image has (e.g. a `node -e` HTTP check).
 
 ## 5. Bring it up
 
@@ -161,6 +177,8 @@ docker compose ps
 ```
 
 Always recheck `docker compose ps` after — `unless-stopped` will keep restarting a broken container forever, but it'll be marked `(unhealthy)`.
+
+If `git pull` refuses with "your local changes would be overwritten" on `compose.yaml`/`Caddyfile` and this box went through disaster recovery, that's the restore's doing — see `08-backups.md` §10 step 14 before touching anything.
 
 Rollback:
 

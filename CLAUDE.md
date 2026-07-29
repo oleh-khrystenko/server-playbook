@@ -19,7 +19,7 @@ README.md                  index, target stack, placeholders, preflight
 03-swap-and-tuning.md      swapfile, sysctl (swappiness, inotify, somaxconn), journald caps
 04-docker.md               docker-ce from upstream apt, daemon.json, prune crons
 05-app-deploy.md           clone to /opt/<PROJECT>, .env, compose healthchecks, bring up
-06-caddy-cloudflare.md     Cloudflare DNS + Origin Cert, Caddy install, Caddyfile, headers
+06-caddy-cloudflare.md     Cloudflare DNS, Caddy install, Origin Cert, Caddyfile, headers
 07-monitoring.md           outside-in uptime, journalctl/docker commands, optional Netdata/ctop
 08-backups.md              restic → Cloudflare R2, nightly cron, retention 7d/4w/6m, restore drill
 99-runbook.md              incident playbooks (5xx, OOM, disk full, locked-out SSH, key compromise, …)
@@ -56,11 +56,14 @@ Rules when editing:
 
 - **Liveness check** (in README, top of `99-runbook.md`, end of `07`): a three-line `curl` + `docker ps` + `systemctl is-active caddy docker fail2ban ufw`. If you change one copy, update the others.
 - **Caddyfile lives in the repo, symlinked to `/etc/caddy/Caddyfile`** so `git pull` updates the proxy config. Don't propose `/etc/caddy/Caddyfile` as the canonical home.
-- **Caddy uses a Cloudflare Origin Cert (15 yr), not Let's Encrypt.** Cloudflare runs in **Full (strict)** mode. Don't add ACME / LE renewal logic.
+- **Caddy uses a Cloudflare Origin Cert (15 yr), not Let's Encrypt.** Cloudflare runs in **Full (strict)** mode. Don't add ACME / LE renewal logic. `06` §3 seeds the cert/key files with `install … /dev/null …`, i.e. it *truncates* — disaster recovery (`08` §10) installs Caddy from `06` §2 and then skips §3 entirely. Keep those two cross-references in sync.
 - **Web container publishes on `127.0.0.1:3000` only**, never `0.0.0.0`. Caddy proxies to it. Comments throughout the playbook explain that Docker bypasses UFW for `0.0.0.0` published ports — preserve that warning if you touch `04` or `05`.
-- **Backup target paths** in `08` (`/opt/<PROJECT>/.env`, `/opt/<PROJECT>/compose.yaml`, `/opt/<PROJECT>/Caddyfile`, `/etc/caddy`, `/etc/ssh/sshd_config*`, `/etc/ufw`, `/etc/fail2ban/jail.local`, `/etc/fail2ban/jail.d`, `/etc/docker/daemon.json`) are the contract that disaster recovery (`08 §10`) depends on. Adding a config file elsewhere on the system means adding it here too.
+- **Backup target paths** in `08` (`/opt/<PROJECT>/.env`, `/opt/<PROJECT>/compose.yaml`, `/opt/<PROJECT>/Caddyfile`, `/etc/caddy`, `/etc/ssh/sshd_config*`, `/etc/ufw`, `/etc/fail2ban/jail.local`, `/etc/fail2ban/jail.d`, `/etc/docker/daemon.json`, `/etc/apt/apt.conf.d/5{2,3}unattended-upgrades-*`, `/usr/local/sbin/<PROJECT>-backup.sh`, `/etc/cron.d/<PROJECT>-backup`) are the contract that disaster recovery (`08 §10`) depends on — the last two make the backup pipeline itself part of what a recovered box gets back. Adding a config file elsewhere on the system means adding it here too.
 - **Compose v2 file is `compose.yaml`** (not `docker-compose.yml`). `05` documents the resolution order — keep it.
-- **Time/cron windows are deliberate**: backups at 03:15 UTC, image prune at 04:00 Sun, buildx prune 04:30 Sun, unattended-upgrade reboot 04:00 Sun. Don't introduce conflicts.
+- **Only Caddy auto-upgrades.** `01` §6 adds `site=dl.cloudsmith.io` to unattended-upgrades; `download.docker.com` is deliberately excluded because live restore only spans patch releases. Docker upgrades are a manual step (`04` §4). Don't "simplify" by adding docker-ce back.
+- **Guards are `if` blocks, not comments.** Any step whose next command is destructive if a precondition failed (firewall deletes, `mkswap`, restoring over a volume) must enforce the check in shell, and its failure branch must print something. A check that prints nothing on failure reads as success at 3am.
+- **`ufw status` renders the rule files, not the live kernel state.** After anything that rewrites `/etc/ufw` (notably a restic restore), `sudo ufw reload` is required, and the honest verification is an external `curl --resolve` against the origin.
+- **Time/cron windows are deliberate**: backup 03:15 UTC daily (`forget --prune` runs *every* night; Sunday only adds `restic check`), unattended-upgrade reboot at 04:00 **on any night a reboot is pending** — `Automatic-Reboot-Time` takes no day-of-week, so never describe it as a Sunday-only window — image prune 05:00 Sun, buildx prune 05:30 Sun. Don't introduce conflicts: nothing may overlap 04:00 on *any* night. The backup script's unconditional `restic unlock` covers the residual overrun risk.
 
 ## When adding a new step
 

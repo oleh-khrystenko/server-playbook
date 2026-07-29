@@ -24,9 +24,10 @@ restic version           # should be 0.16+
 ## 3. Repo password
 
 ```bash
-sudo install -d -m 700 /root
-sudo umask 077
-openssl rand -base64 48 | sudo tee /root/.restic-password > /dev/null
+# the guard matters: re-running this must never rotate the password of an
+# already-initialised repo — that would make every existing snapshot unreadable
+sudo test -s /root/.restic-password || \
+    openssl rand -base64 48 | sudo tee /root/.restic-password > /dev/null
 sudo chmod 600 /root/.restic-password
 ```
 
@@ -83,6 +84,10 @@ fi
 set -a
 . "$ENV_FILE"
 set +a
+
+# Clear any stale lock left by an interrupted previous run (e.g. reboot mid-prune).
+# Safe on this stack: this host is the repo's only writer.
+restic unlock
 
 REDIS_CONTAINER=<PROJECT>-redis-1
 REDIS_VOL=/var/lib/docker/volumes/<PROJECT>_redis_data/_data
@@ -143,6 +148,10 @@ for p in \
     /etc/fail2ban/jail.local \
     /etc/fail2ban/jail.d \
     /etc/docker/daemon.json \
+    /etc/apt/apt.conf.d/52unattended-upgrades-local \
+    /etc/apt/apt.conf.d/53unattended-upgrades-thirdparty \
+    /usr/local/sbin/<PROJECT>-backup.sh \
+    /etc/cron.d/<PROJECT>-backup \
     "$STAGE/redis" \
     "$STAGE/mongo"; do
     [ -e "$p" ] && PATHS+=("$p")
@@ -189,7 +198,7 @@ MAILTO=""
 EOF
 ```
 
-03:15 UTC sits before the 04:00 unattended-upgrade reboot window — keeps both jobs from competing on Sunday.
+03:15 UTC gives the backup ~45 min before the 04:00 unattended-upgrade reboot window; the docker prunes run after it (05:00/05:30, see `04`). That reboot window is **nightly**, not Sunday-only (`Automatic-Reboot-Time` in `01` takes no day-of-week), and so is the risky part of the backup: `forget --prune` runs **every night** (step 5 of the script) — only the `restic check` is Sunday-only, which just makes Sunday's run the longest. Any night's prune can therefore be cut short by a reboot. That is exactly why the `restic unlock` at the top of the script is unconditional: it clears the stale lock on the next run whatever night it happened.
 
 Optional: ping a Healthchecks.io URL after the backup finishes successfully — append to the script:
 
@@ -229,14 +238,134 @@ For a Mongo restore drill spin up a throwaway Mongo container and `mongorestore 
 
 ## 10. Disaster recovery — bring up a new VPS
 
-If the original box is gone:
+If the original box is gone. Bare `restic …` commands below assume the env is loaded — wrap them like everywhere else in this file: `sudo bash -c 'set -a; . /etc/restic/<PROJECT>.env; set +a; restic …'`.
 
 1. Stand up a new VPS (same Ubuntu 24.04). Run `01` through `04` from this playbook.
-2. Install restic, drop in `/etc/restic/<PROJECT>.env` (R2 keys + repo URL) and `/root/.restic-password`.
-3. `restic restore latest --target /` (yes, root) — this restores `/opt/<PROJECT>`, `/etc/caddy`, configs.
-4. `cd /opt/<PROJECT> && docker compose up -d --build`.
-5. `mongorestore` the latest mongo dump from `/tmp/<STAGE>/mongo/` (extract from the snapshot first).
-6. Re-run step 06 (Caddy/Cloudflare) — the cert+key files come back from the restore; only the DNS A record needs updating to the new IP.
+2. Clone the app repo into `/opt/<PROJECT>` exactly as in `05` §1. The backup holds only `.env`/`compose.yaml`/`Caddyfile`, **not the source code** (§11) — without the clone, step 8's `--build` has nothing to build. Clone **before** restoring: `git clone` refuses a non-empty directory. The old deploy key died with the box — generate a fresh one (`05` §1) and add it to GitHub.
+3. Install Caddy — **`06` §2 only**. It comes before the restore so the package's default files land first and step 5 overlays them, and so the service exists for step 10. `06` §3 must **never** be re-run here — its `install … /dev/null …` lines create *empty* files, which would truncate the cert and key you are about to restore, and Cloudflare shows the private key exactly once.
+4. Install restic, drop in `/etc/restic/<PROJECT>.env` (R2 keys + repo URL) and `/root/.restic-password`.
+5. `restic restore latest --target /` (yes, root) — restores `/etc/caddy` (cert, key, the `Caddyfile` symlink), system configs, the backup script + its cron file, and the staged Redis/Mongo dumps under `/tmp/<PROJECT>-backup-*/`; it also overwrites the freshly cloned `compose.yaml`/`Caddyfile` with the known-good production copies and brings back `.env`.
+6. Realign and re-apply what the restore just overwrote. Two separate problems: restic brings back the **old box's numeric UIDs** (the new box's `caddy` and even `<USER>` may have different ones, and a `600` file owned by a foreign UID is unreadable), and the running services loaded their configs *before* the restore, so files on disk and behaviour in memory now disagree — including any old-box drift like an `ignoreip` allowlist in fail2ban:
+
+   ```bash
+   # ownership
+   sudo chown <USER>:<USER> /opt/<PROJECT>/.env /opt/<PROJECT>/compose.yaml /opt/<PROJECT>/Caddyfile
+   sudo chown -R caddy:caddy /etc/caddy/tls
+
+   # re-apply restored configs (docker restart is free here — no containers run yet)
+   sudo systemctl reload ssh
+   sudo systemctl restart fail2ban
+   sudo systemctl restart docker
+   ```
+
+   ufw and caddy get the same treatment in their own steps (10 and 11) because each needs its own verification.
+7. Put the Redis state back **before** the first full start. The primary artefact is **`appendonlydir`**: with `appendonly yes` (this stack's config, `05` §4) redis loads *only* the AOF at startup and **ignores `dump.rdb` completely** — verified on redis 7.0: a volume holding only `dump.rdb` comes up with `DBSIZE 0` and a fresh empty AOF then shadows the data. So the gate below requires the AOF and treats the RDB as secondary:
+
+   ```bash
+   cd /opt/<PROJECT>
+   docker compose up -d redis && docker compose stop redis    # let compose create the volume
+   STAGE_DIR=$(ls -dt /tmp/<PROJECT>-backup-* 2>/dev/null | head -1)
+   VOL=/var/lib/docker/volumes/<PROJECT>_redis_data/_data
+
+   # sudo on every test below: the stage dir was created by root's mktemp (mode 700),
+   # so a plain [ -d ] from your user always fails and would misreport "no data"
+   if [ -n "$STAGE_DIR" ] && sudo test -d "$STAGE_DIR/redis/appendonlydir"; then
+       sudo rm -rf "$VOL/appendonlydir"                       # fresh empty AOF would shadow the restored one
+       sudo cp -r "$STAGE_DIR/redis/appendonlydir" "$VOL/"
+       sudo cp "$STAGE_DIR/redis/dump.rdb" "$VOL/" 2>/dev/null || true   # secondary; fine if absent
+       echo "AOF restored from $STAGE_DIR"
+   elif [ -n "$STAGE_DIR" ] && sudo test -s "$STAGE_DIR/redis/dump.rdb"; then
+       sudo rm -rf "$VOL/appendonlydir"
+       sudo cp "$STAGE_DIR/redis/dump.rdb" "$VOL/"
+       echo "ONLY dump.rdb in the backup — redis with appendonly yes will IGNORE it."
+       echo "Convert it to an AOF first (block below) before moving to step 8."
+   else
+       echo "NO REDIS DATA RESTORED — stop here, check: restic ls latest | grep redis"
+   fi
+   ```
+
+   Ownership after these root-owned copies is deliberately **not** fixed here: the official redis image starts as root and its entrypoint chowns everything in `/data` to the `redis` user before dropping privileges (`find . \! -user redis -exec chown redis` + `gosu`). That self-heal disappears the day someone adds a `user:` directive to the redis service — then chown the volume contents yourself.
+
+   The dump.rdb-only conversion (sequence verified end-to-end: RDB loads with AOF off, `CONFIG SET` writes the AOF from live data, the restart keeps it):
+
+   ```bash
+   cd /opt/<PROJECT>
+   docker compose run --rm -d --name <PROJECT>-rdbload redis redis-server --appendonly no
+   sleep 2
+   LOADED=$(docker exec <PROJECT>-rdbload redis-cli dbsize)
+   if [ "${LOADED:-0}" -gt 0 ]; then
+       docker exec <PROJECT>-rdbload redis-cli config set appendonly yes   # writes appendonlydir
+       sleep 2
+       echo "converted: $LOADED keys now in the AOF"
+   else
+       echo "ABORT: RDB did not load (dbsize=${LOADED:-none}) — NOT enabling AOF over an empty dataset"
+   fi
+   docker exec <PROJECT>-rdbload redis-cli shutdown 2>/dev/null || true
+   docker rm -f <PROJECT>-rdbload 2>/dev/null || true
+   ```
+
+8. `cd /opt/<PROJECT> && docker compose up -d --build`, then confirm the data actually loaded: `docker compose exec redis redis-cli DBSIZE` — a `0` here means redis started without the restored AOF: re-check step 7, in particular whether you hit the dump.rdb-only case and skipped the conversion.
+9. Mongo — usually **skip this step**. Atlas is managed and survives your VPS dying; restoring an older dump over live data is exactly the mistake §9 warns about. Run it only if the Atlas data itself is lost. Self-contained on purpose: `$STAGE_DIR` from step 7 doesn't survive a new terminal, and `mongorestore` isn't installed on the host — the same `mongo:7` image the backup uses does the job:
+
+   ```bash
+   STAGE_DIR=$(ls -dt /tmp/<PROJECT>-backup-* 2>/dev/null | head -1)
+   # sudo test: the stage dir is root-only, mode 700 — see step 7
+   if [ -z "$STAGE_DIR" ] || ! sudo test -d "$STAGE_DIR/mongo"; then
+       echo "NO MONGO DUMP IN THE RESTORE — check: restic ls latest | grep mongo"
+   else
+       MONGODB_URI=$(grep -E '^MONGODB_URI=' /opt/<PROJECT>/.env | head -1 | cut -d= -f2-)
+       MONGODB_URI=${MONGODB_URI%\"}; MONGODB_URI=${MONGODB_URI#\"}
+       MONGODB_URI=${MONGODB_URI%\'}; MONGODB_URI=${MONGODB_URI#\'}   # same both-quote handling as the backup script
+       # --drop: replace collections with the dump's state
+       docker run --rm -v "$STAGE_DIR/mongo:/dump" -e "MONGODB_URI=$MONGODB_URI" mongo:7 \
+           sh -c 'mongorestore --uri="$MONGODB_URI" --drop /dump'
+   fi
+   ```
+10. Point Caddy at the restored config — the cert, key and the `/etc/caddy/Caddyfile → /opt/<PROJECT>/Caddyfile` symlink all came back in step 5, so there is nothing to paste. First prove caddy can actually read its key (ownership was realigned in step 6) — the same check `06` §4 uses; skip it and this surfaces later as an unexplained TLS handshake failure:
+
+    ```bash
+    sudo -u caddy test -r /etc/caddy/tls/origin-key.pem && echo "key readable" || echo "STOP: caddy cannot read its key"
+
+    sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    sudo systemctl reload caddy
+    ```
+
+11. Reload the firewall — this one is quietly dangerous. restic puts `/etc/ufw/*` back, but the kernel is still enforcing what `02` §3 loaded on *this* box (80/443 open to the world). `ufw status` renders the restored **files**, so it will show your locked-down ruleset while the live firewall is still wide open:
+
+    ```bash
+    sudo ufw reload
+    sudo ufw status verbose
+    ```
+
+    Then verify against real behaviour rather than config — from your laptop, not the server:
+
+    ```bash
+    curl -sk --resolve "<DOMAIN>:443:<IPV4>" https://<DOMAIN>/ -o /dev/null -w "%{http_code}\n" --max-time 8
+    ```
+
+    `000` = origin locked to Cloudflare. `200` = reachable from anywhere: correct if you never applied `06` §7, a hole if you did.
+
+12. Update the DNS A/AAAA records in Cloudflare to the new IP.
+
+13. Prove the new box backs **itself** up — the script and cron file came back in step 5, but "restored" is not "running", and this is the exact gap that bites hardest: a freshly recovered server that quietly makes no backups looks perfectly healthy:
+
+    ```bash
+    ls -la /usr/local/sbin/<PROJECT>-backup.sh /etc/cron.d/<PROJECT>-backup
+    sudo /usr/local/sbin/<PROJECT>-backup.sh
+    sudo bash -c 'set -a; . /etc/restic/<PROJECT>.env; set +a; restic snapshots --compact' | tail -3
+    ```
+
+    The newest snapshot must carry **this box's hostname** and be minutes old. The Healthchecks ping (`07` §1, `§7` above) is the standing alarm for a silent backup stop — but only if you wired it.
+
+14. Reconcile git state. Step 5 overwrote tracked files (`compose.yaml`, `Caddyfile`) inside the clone, so if production ran anything uncommitted, the tree is now dirty — and the standard update flow (`git pull`, `05` "Updating later") will refuse to run until someone deals with it, probably in a hurry:
+
+    ```bash
+    cd /opt/<PROJECT>
+    git status --short               # expect "M compose.yaml" / "M Caddyfile" at most
+    git diff compose.yaml Caddyfile  # what production ran vs what the repo says
+    ```
+
+    Empty diff: nothing to do. Non-empty: the old box ran config that never got committed — decide once, now. Either commit the restored state as the truth (`git add compose.yaml Caddyfile && git commit -m "restore: production config from backup"`, push it), or discard it in favour of the repo (`git checkout -- compose.yaml Caddyfile`, then `docker compose up -d --build` and `sudo systemctl reload caddy` to actually run what you just chose). Don't leave the tree dirty.
 
 Test this once a quarter on a throwaway VPS. RTO target: 30 min from clean image to live `200`.
 

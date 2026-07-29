@@ -21,6 +21,25 @@ Cloudflare can't reach the origin.
 3. If SSH works: `systemctl is-active caddy` — restart if dead: `sudo systemctl restart caddy`.
 4. `sudo ufw status` — confirm 80/443 still allowed.
 5. `ss -tlnp | grep -E ':80|:443'` — Caddy listening? If not, `journalctl -u caddy -n 100`.
+6. **If you applied the Cloudflare-only lockdown (`06` §7):** the rule list can look perfectly healthy while a *newly published* Cloudflare range is missing — traffic from that range is dropped, so the site fails for some visitors and works for others. Check for drift explicitly:
+
+   ```bash
+   # fetch the lists separately (ips-v4 has no trailing newline; one curl over both
+   # URLs glues two ranges) and validate EACH: Cloudflare reaches this origin over
+   # IPv6 too (AAAA record), so "v4 fetched, v6 missing" is inconclusive, not OK
+   CF_V4=$(curl -fsS https://www.cloudflare.com/ips-v4)
+   CF_V6=$(curl -fsS https://www.cloudflare.com/ips-v6)
+   if [ "$(echo "$CF_V4" | grep -c '/')" -lt 5 ] || [ "$(echo "$CF_V6" | grep -c '/')" -lt 3 ]; then
+       echo "could not fetch both range lists — INCONCLUSIVE, do not read this as OK"
+   else
+       for ip in $CF_V4 $CF_V6; do
+           sudo ufw status | grep -qF "$ip" || echo "MISSING: $ip"
+       done
+       echo "range check complete"
+   fi
+   ```
+
+   Only "range check complete" with no `MISSING:` lines above it means clean — an empty result means the check never ran (likely if this box's own network is the problem). Add any missing range back with the rule form from `06` §7 (`sudo ufw allow proto tcp from <range> to any port 80,443 comment 'Cloudflare edge'`), then `sudo ufw reload` — `ufw status` prints the rule *files*, so a rule can read as present while the kernel still enforces the older set. Cross-check against `journalctl -k --since '1 hour ago' | grep 'UFW BLOCK'`; dropped Cloudflare traffic shows up there.
 
 ### A.2 — `curl https://<DOMAIN>` returns 502 / 504
 
@@ -98,18 +117,24 @@ sudo systemctl restart docker
 
 ## D. SSH locked out
 
-You changed sshd config and your session is dead. **As long as you have the provider console**, you're fine.
+You changed sshd config and your session is dead. Two paths back in.
 
-1. Open the provider's web console (KVM / serial). Log in as `root` (provider usually allows console root) or `<USER>`.
+**Path 1 — provider web console.** Works only if `<USER>` has the console password from `02` §1 (root is locked and key auth doesn't apply on a console — with no password anywhere, the console login prompt is unusable; use path 2).
+
+1. Open the provider's web console (KVM / serial). Log in as `<USER>` with the console password.
 2. `sudo cat /etc/ssh/sshd_config.d/01-hardening.conf`
 3. Fix the offending directive.
 4. `sudo sshd -t` — must be silent.
 5. `sudo systemctl reload ssh`
 
-If the issue is "I removed my own pubkey":
-1. Console-login as your user.
-2. `vim ~/.ssh/authorized_keys` — paste your key back.
-3. `chmod 600 ~/.ssh/authorized_keys`
+**Path 2 — provider rescue mode.** Boot the provider's rescue system (OVH/Hetzner: "rescue mode" in the panel; you get temporary root credentials for a live OS), then edit the real disk offline:
+
+1. Boot into rescue, SSH in with the rescue credentials.
+2. Find and mount the VPS root filesystem: `lsblk`, then `mount /dev/sda1 /mnt` (device name varies — pick the big ext4 partition).
+3. Fix the config on the mounted disk: `vi /mnt/etc/ssh/sshd_config.d/01-hardening.conf`.
+4. `umount /mnt`, disable rescue mode in the panel, reboot into the normal system.
+
+If the issue is "I removed my own pubkey": same two paths — edit `~/.ssh/authorized_keys` (path 1) or `/mnt/home/<USER>/.ssh/authorized_keys` (path 2), paste your key back, `chmod 600`.
 
 ---
 
@@ -125,6 +150,13 @@ Treat as a real breach.
 6. Rotate the R2 API token.
 7. `sudo last -F | head -50` — review login history.
 8. `sudo journalctl -u ssh --since '7 days ago' | grep 'Accepted'` — confirm authorised logins only.
+9. Sweep shell history for pasted secrets — heredoc bodies typed in interactive sessions live in history files, and the attacker had read access to them:
+
+   ```bash
+   sudo grep -lE 'PRIVATE KEY|API|SECRET|PASSWORD|TOKEN' /home/*/.bash_history /root/.bash_history 2>&1
+   ```
+
+   Any hit: those secrets are burned — rotate them too, then truncate the file (`> ~/.bash_history; history -c`).
 
 ---
 
@@ -163,6 +195,7 @@ sudo run-parts --test /etc/cron.daily   # not for /etc/cron.d, just sanity
 ```
 
 Common causes:
+- A previous run was interrupted (reboot mid-prune/check) and left a stale repo lock — log shows `repository is already locked`. Fix: `sudo bash -c 'set -a; . /etc/restic/<PROJECT>.env; set +a; restic unlock'`. The script runs `restic unlock` at start, so this self-heals the next night — unless the lock belongs to a *live* concurrent run; check `ps aux | grep restic` first.
 - R2 credentials rotated and not updated in `/etc/restic/<PROJECT>.env`.
 - `/root/.restic-password` permission accidentally changed → can't read.
 - Mongo URI changed in `.env` and the script's parser broke.
